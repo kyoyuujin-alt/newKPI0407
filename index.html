@@ -303,6 +303,8 @@ const state = {
 
 // ── Firebase init ──────────────────────────────────────────────────────────
 let db = null;
+let _isSaving = false;
+let _isListening = false;
 
 function showLoading(msg){
   document.getElementById('loadingOverlay').style.display='flex';
@@ -312,7 +314,6 @@ function hideLoading(){ document.getElementById('loadingOverlay').style.display=
 
 function initFirebase(){
   showLoading('連線 Firebase 中...');
-  // load Firebase SDK via CDN
   const s1 = document.createElement('script');
   s1.src = 'https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js';
   s1.onload = ()=>{
@@ -330,30 +331,36 @@ function initFirebase(){
   document.head.appendChild(s1);
 }
 
-let _isSaving = false;
+function applyRemoteData(remote){
+  if(!remote) return;
+  PRODUCTS.forEach(p=>{
+    // 只在 Firebase 有該商品資料時才更新，避免空資料覆蓋本機
+    if(remote[p] && typeof remote[p] === 'object'){
+      state.data[p] = migrateProduct(JSON.parse(JSON.stringify(remote[p])));
+    }
+  });
+}
 
 function loadFromFirebase(){
   showLoading('載入資料中...');
   db.ref(DB_PATH).once('value').then(snapshot=>{
     const saved = snapshot.val();
-    if(saved){
-      PRODUCTS.forEach(p=>{
-        state.data[p] = migrateProduct(saved[p] || null);
+    if(saved) applyRemoteData(saved);
+
+    // 避免重複監聽
+    if(!_isListening){
+      _isListening = true;
+      db.ref(DB_PATH).on('value', snapshot=>{
+        if(_isSaving) return;
+        const remote = snapshot.val();
+        if(!remote) return;
+        applyRemoteData(remote);
+        renderAll();
+        const now = new Date();
+        const ts = `上次同步：${now.getMonth()+1}/${now.getDate()} ${now.getHours()}:${String(now.getMinutes()).padStart(2,'0')}`;
+        document.getElementById('saveStatus').textContent = ts;
       });
     }
-    // 即時監聽其他人的更新
-    db.ref(DB_PATH).on('value', snapshot=>{
-      if(_isSaving) return; // 自己儲存時不覆蓋
-      const remote = snapshot.val();
-      if(!remote) return;
-      PRODUCTS.forEach(p=>{
-        if(remote[p]) state.data[p] = migrateProduct(remote[p]);
-      });
-      renderAll();
-      const now = new Date();
-      const ts = `上次同步：${now.getMonth()+1}/${now.getDate()} ${now.getHours()}:${String(now.getMinutes()).padStart(2,'0')}`;
-      document.getElementById('saveStatus').textContent = ts;
-    });
     hideLoading();
     renderAll();
   }).catch(e=>{
@@ -366,14 +373,17 @@ function loadFromFirebase(){
 // ── save ──────────────────────────────────────────────────────────────────
 function saveData(){
   if(!db){ showToast('❌ 尚未連線 Firebase'); return; }
+  if(_isSaving) return; // 避免重複儲存
   _isSaving = true;
   showToast('⏳ 儲存中...');
-  db.ref(DB_PATH).set(state.data).then(()=>{
+  // 深拷貝避免儲存到 undefined
+  const payload = JSON.parse(JSON.stringify(state.data));
+  db.ref(DB_PATH).set(payload).then(()=>{
     const now = new Date();
     const ts = `上次儲存：${now.getMonth()+1}/${now.getDate()} ${now.getHours()}:${String(now.getMinutes()).padStart(2,'0')}`;
     document.getElementById('saveStatus').textContent = ts;
     showToast('✅ 已儲存');
-    setTimeout(()=>{ _isSaving = false; }, 2000);
+    setTimeout(()=>{ _isSaving = false; }, 3000);
   }).catch(e=>{
     showToast('❌ 儲存失敗：' + e.message);
     _isSaving = false;
@@ -759,12 +769,13 @@ function toggleEdit(){
   btn.className='btn '+(state.editMode?'btn-edit-active':'btn-ghost');
   renderTable();
 }
+// ── debounced save 已移除，改為手動儲存 ──────────────────────────────────
+
 function updateData(type,month,field,value){
   const d=state.data[state.product];
   const row=(type==='rev'?d.newRevenue:d.subscription).find(r=>r.month===month);
   if(!row) return;
   row[field]=Math.max(0,Number(value));
-  // 實績變更時自動重算比率
   if(type==='rev' && (field==='actual'||field==='sweActual')){
     function autoRatio(a,b){ return b>0?((a/b)*100).toFixed(1):''; }
     if(field==='actual'){
@@ -860,8 +871,16 @@ function saveComment(field,value){
   state.data[state.product].comments[state.commentMonth][field]=value;
   if(field==='status') renderComment();
 }
-function lockComment(){state.data[state.product].comments[state.commentMonth].locked=true;renderComment();}
-function unlockComment(){state.data[state.product].comments[state.commentMonth].locked=false;renderComment();}
+function lockComment(){
+  state.data[state.product].comments[state.commentMonth].locked=true;
+  renderComment();
+  saveData();
+}
+function unlockComment(){
+  state.data[state.product].comments[state.commentMonth].locked=false;
+  renderComment();
+  saveData();
+}
 
 window.addEventListener('resize',drawChart);
 initFirebase();
